@@ -107,26 +107,36 @@ function removeUniformPhotoBackground(canvas){
  const pad=Math.max(2,Math.round(Math.min(width,height)*.008));left=Math.max(0,left-pad);top=Math.max(0,top-pad);right=Math.min(width-1,right+pad);bottom=Math.min(height-1,bottom+pad);
  return {removed:true,bounds:{x:left,y:top,width:right-left+1,height:bottom-top+1}};
 }
+async function removeProductBackgroundAI(file){
+ if(!token)throw Error('Sign in as store administrator first.');
+ const form=new FormData();form.append('image',file,file.name||'rizkcell-product-photo');
+ const response=await fetch(base+'/functions/v1/remove-product-background',{method:'POST',headers:{apikey:key,Authorization:'Bearer '+token},body:form});
+ if(!response.ok){let detail='';try{const data=await response.json();detail=data.error||data.message||''}catch(_){try{detail=await response.text()}catch(__){}}throw Error(detail||('AI background removal failed ('+response.status+').'));}
+ const blob=await response.blob();if(!blob.type.startsWith('image/'))throw Error('AI service returned an invalid image.');
+ return new File([blob],'rizkcell-ai-cutout-'+Date.now()+'.png',{type:blob.type||'image/png',lastModified:Date.now()});
+}
 async function normalizeProductPhoto(file){
  if(!file||!file.type.startsWith('image/'))throw Error('Choose an image file.');
  if(file.size>20*1024*1024)throw Error('Photo is too large. Choose an image under 20 MB.');
- const img=await loadPhotoImage(file),maxSide=900,scale=Math.min(1,maxSide/Math.max(img.naturalWidth||img.width,img.naturalHeight||img.height));
+ let img,aiRemoved=false,aiError='';
+ try{const cutout=await removeProductBackgroundAI(file);img=await loadPhotoImage(cutout);aiRemoved=true}catch(e){aiError=e.message;img=await loadPhotoImage(file)}
+ const maxSide=900,scale=Math.min(1,maxSide/Math.max(img.naturalWidth||img.width,img.naturalHeight||img.height));
  const work=document.createElement('canvas');work.width=Math.max(1,Math.round((img.naturalWidth||img.width)*scale));work.height=Math.max(1,Math.round((img.naturalHeight||img.height)*scale));
  const workCtx=work.getContext('2d',{willReadFrequently:true});workCtx.drawImage(img,0,0,work.width,work.height);
- const background=removeUniformPhotoBackground(work),source=background.removed?work:img;
- const bounds=background.removed?background.bounds:findPhotoContentBounds(img),size=1200,padding=72,canvas=document.createElement('canvas');canvas.width=size;canvas.height=size;
+ const background=aiRemoved?{removed:true,bounds:findPhotoContentBounds(img)}:removeUniformPhotoBackground(work),source=aiRemoved?img:(background.removed?work:img);
+ const bounds=aiRemoved?findPhotoContentBounds(img):(background.removed?background.bounds:findPhotoContentBounds(img)),size=1200,padding=72,canvas=document.createElement('canvas');canvas.width=size;canvas.height=size;
  const ctx=canvas.getContext('2d');ctx.fillStyle='#ffffff';ctx.fillRect(0,0,size,size);
  const available=size-padding*2,ratio=Math.min(available/bounds.width,available/bounds.height),w=bounds.width*ratio,h=bounds.height*ratio,x=(size-w)/2,y=(size-h)/2;
  ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';ctx.drawImage(source,bounds.x,bounds.y,bounds.width,bounds.height,x,y,w,h);
  const blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(Error('Could not prepare this photo.')),'image/jpeg',.9));
  if(blob.size>5*1024*1024)throw Error('Prepared photo is still over 5 MB. Choose a smaller photo.');
- return {file:new File([blob],'rizkcell-product-'+Date.now()+'.jpg',{type:'image/jpeg',lastModified:Date.now()}),backgroundRemoved:background.removed};
+ return {file:new File([blob],'rizkcell-product-'+Date.now()+'.jpg',{type:'image/jpeg',lastModified:Date.now()}),backgroundRemoved:background.removed,aiRemoved,aiError};
 }
 function prepareProductPhoto(input){
  preparedProductPhoto=null;releasePhotoPreview();const wrap=$('photoPreviewWrap'),status=$('photoStatus'),preview=$('photoPreview'),file=input.files&&input.files[0];
  if(!file){wrap.hidden=true;photoProcessing=null;return}
  wrap.hidden=false;status.textContent='Preparing photo automatically...';preview.removeAttribute('src');
- photoProcessing=(async()=>{try{const result=await normalizeProductPhoto(file);preparedProductPhoto=result.file;releasePhotoPreview();photoPreviewObjectUrl=URL.createObjectURL(result.file);preview.src=photoPreviewObjectUrl;status.textContent=result.backgroundRemoved?'Photo prepared: background removed and product centered on white.':'Photo prepared and centered on white. Original background kept because it could not be safely removed.'}catch(e){preparedProductPhoto=null;status.textContent='Automatic photo preparation failed: '+e.message+' The original photo will be uploaded.'}})();
+ photoProcessing=(async()=>{try{const result=await normalizeProductPhoto(file);preparedProductPhoto=result.file;releasePhotoPreview();photoPreviewObjectUrl=URL.createObjectURL(result.file);preview.src=photoPreviewObjectUrl;status.textContent=result.aiRemoved?'AI background removed. Product centered on white.':(result.backgroundRemoved?'Simple background removed. Product centered on white.':'Photo centered on white; original background kept. AI unavailable: '+(result.aiError||'check AI setup.'))}catch(e){preparedProductPhoto=null;status.textContent='Automatic photo preparation failed: '+e.message+' The original photo will be uploaded.'}})();
 }
 function clearForm(){editing=null;for(let id of ['name','description','price','barcode','oldPrice','photo'])$(id).value='';preparedProductPhoto=null;photoProcessing=null;releasePhotoPreview();$('photoPreviewWrap').hidden=true;$('photoPreview').removeAttribute('src');$('photoStatus').textContent='';$('stock').checked=true;$('stockQty').value='';$('formTitle').textContent='Add product'}function adminList(){let d=$('adminList');d.replaceChildren();if(!token)return;for(let p of products){let row=el('div',undefined,d);row.className='line';el('span',p.name,row);btn('Edit',row,()=>{editing=p;$('name').value=p.name;$('category').value=p.category;$('description').value=p.description||'';$('price').value=p.price;$('oldPrice').value=p.old_price||'';$('barcode').value=p.barcode||'';$('stock').checked=p.in_stock;$('stockQty').value=p.stock_qty??'';$('formTitle').textContent='Edit product'});btn('QR',row,()=>showProductQr(p));btn('Delete',row,async()=>{if(!confirm('Delete '+p.name+'?'))return;try{await req('/rest/v1/products?id=eq.'+p.id,{method:'DELETE'},true);await load()}catch(e){$('msg').textContent=e.message}})}}
 function isNormalizedProductPhoto(url){return /\/product-images\/cleaned-/i.test(String(url||''))}
@@ -137,7 +147,7 @@ async function normalizeExistingProductPhotos(){
   products=await req('/rest/v1/products?select=*&order=id.desc');render();adminList();
   const candidates=products.filter(p=>p.image_url&&!isNormalizedProductPhoto(p.image_url));
   if(!candidates.length){status.textContent='All existing product photos are already prepared.';return}
-  if(!confirm('Prepare '+candidates.length+' existing product photos? Original image files will be kept. Each product will be switched to a cleaned white-background copy. Keep this app open until it finishes.'))return;
+  if(!confirm('Prepare '+candidates.length+' existing product photos with AI? This uses Remove.bg credits. Original image files will be kept. Each product will be switched to a white-background copy. Keep this app open until it finishes.'))return;
   button.disabled=true;let completed=0,failed=[];
   for(let i=0;i<candidates.length;i++){
    const product=candidates[i];
